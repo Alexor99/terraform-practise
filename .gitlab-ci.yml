@@ -1,0 +1,168 @@
+image: docker:20.10
+
+services:
+  - name: docker:20.10-dind
+    command: ["--tls=false"]
+
+stages:
+  - build
+  - deploy
+  - test
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: ""
+  DOCKER_HOST: tcp://docker:2375
+  TF_WORKING_DIR: "ecs-alb-sandbox/prod"
+
+before_script:
+  - apk add --no-cache jq curl aws-cli
+  - aws --version
+
+build:
+  stage: build
+  script:
+    - |
+      if [ "$CI_COMMIT_BRANCH" == "prod" ]; then
+        ENV="prod"
+      elif [ "$CI_COMMIT_BRANCH" == "dev" ]; then
+        ENV="dev"
+      fi
+    
+    # Get variables from ssm parameter depends on env
+    - export "ECS_CLUSTER=$(aws ssm get-parameter --name "/envs/$ENV/ecs_cluster" --with-decryption --query "Parameter.Value" --output text)"
+    - export "ECS_SERVICE=$(aws ssm get-parameter --name "/envs/$ENV/ecs_service" --with-decryption --query "Parameter.Value" --output text)"
+    - export "ECR_REPOSITORY=$(aws ssm get-parameter --name "/envs/$ENV/ecr_repository" --with-decryption --query "Parameter.Value" --output text)"
+ 
+    - IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$CI_COMMIT_SHORT_SHA"
+
+    - echo "Logging in to ECR..."
+    # Docker login to ECR
+    - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY
+    # Docker build with writing build-arg (used inside ECS container for later CICD test step)
+    - docker build
+      --build-arg CI_PIPELINE_ID="$CI_PIPELINE_ID"
+      --build-arg CI_COMMIT_BRANCH="$CI_COMMIT_BRANCH"
+      --build-arg CI_COMMIT_SHORT_SHA="$CI_COMMIT_SHORT_SHA"
+      --build-arg ENV_NAME="$ENV"
+      -t $IMAGE ./ecs-alb-sandbox/app
+    # Docker push  
+    - docker push $IMAGE
+    # Export variables to runner.env for usage in next steps
+    - echo IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$CI_COMMIT_SHORT_SHA" >> runner.env
+    - echo "ENV=$ENV" >> runner.env
+    - echo "ECS_CLUSTER=$ECS_CLUSTER" >> runner.env
+    - echo "ECS_SERVICE=$ECS_SERVICE" >> runner.env
+    - echo "ECR_REPOSITORY=$ECR_REPOSITORY" >> runner.env    
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "prod"'
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+      changes:
+        - ecs-alb-sandbox/app/**/*
+    - when: never
+  artifacts:
+    reports:
+      dotenv: runner.env
+
+deploy:
+  stage: deploy
+  script:
+
+    - cd $TF_WORKING_DIR
+
+    - echo "Deploying to $ENV"
+
+    # Initialization task-def.json
+    # Set IMAGE in task-def.json
+    - sed "s|<IMAGE>|$IMAGE|" task-def-template.json > task-def.json
+    # Get ecs_task_family from ssm parameter depends on env
+    - export "FAMILY=$(aws ssm get-parameter --name "/envs/$ENV/ecs_task_family" --with-decryption --query "Parameter.Value" --output text)"
+    # Set FAMILY in task-def.json
+    - sed -i "s|<FAMILY>|$FAMILY|" task-def.json
+    # Register new Task Definition and save revision
+    - NEW_REVISION=$(aws ecs register-task-definition --cli-input-json file://task-def.json --query "taskDefinition.revision" --output text)
+    # Update nodejs-service by new task-definition with force-new-deployment
+    - aws ecs update-service --cluster $ECS_CLUSTER --service $ECS_SERVICE --task-definition $FAMILY:$NEW_REVISION --force-new-deployment
+    
+    # CLI get a link to an environment from ssm-parameter based on route53 name & path to a healthcheck, that is exported to env variable for later CICD test step to use
+    - echo "NODEJS_HEALTHCHECK_URL=$(aws ssm get-parameter --name "/envs/$ENV/nodejs_healthcheck_url" --with-decryption --query "Parameter.Value" --output text)" >> runner.env
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "prod"'
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+      changes:
+        - ecs-alb-sandbox/app/**/*
+    - when: never
+  artifacts:
+    reports:
+      dotenv: "ecs-alb-sandbox/prod/runner.env"
+
+test:
+  stage: test
+  before_script:
+  - apk add --no-cache jq curl aws-cli
+
+  # Get PREFIX_LIST_ID|RUNNER_IP|CURRENT_VERSION by CLI for adding gitlab-runner IP to prefix-list(for calling ALB DNS)
+  - export "PREFIX_LIST_ID=$(aws ec2 describe-managed-prefix-lists --query "PrefixLists[?PrefixListName=='office_ips'].PrefixListId" --output text)"
+  - export "RUNNER_IP=$(curl -s ifconfig.me)"
+  - export CURRENT_VERSION=$(aws ec2 describe-managed-prefix-lists --prefix-list-id ${PREFIX_LIST_ID} --query "PrefixLists[0].Version" --output text)
+
+  # Adding gitlab-runner IP to prefix-list
+  - aws ec2 modify-managed-prefix-list --prefix-list-id ${PREFIX_LIST_ID} --current-version ${CURRENT_VERSION} --add-entries Cidr=${RUNNER_IP}/32,Description="GitLab Runner IP"
+  
+  # Export RUNNER_IP|PREFIX_LIST_ID for using in after_script
+  - echo "RUNNER_IP=$RUNNER_IP" >> test_vars.env
+  - echo "PREFIX_LIST_ID=$PREFIX_LIST_ID" >> test_vars.env
+  artifacts:
+    reports:
+      dotenv: test_vars.env
+  script:
+  # Verify that the deployed app is healthy and corresponds to this pipeline version
+  # (compares CI_PIPELINE_ID from the app /health endpoint with the current one)
+  - |
+    echo "Checking health endpoint: $NODEJS_HEALTHCHECK_URL"
+    for i in 1 2 3 4 5; do
+        echo "Attempt $i..."
+        BODY=$(curl -fsS "$NODEJS_HEALTHCHECK_URL" || echo "")
+        if [ -z "$BODY" ]; then
+          echo "No response, retrying..."
+          sleep 10
+          continue
+        fi
+
+        PIPELINE_ID=$(echo "$BODY" | jq -r '.knownVariables.CI_PIPELINE_ID // empty')
+        echo "Got CI_PIPELINE_ID from app: $PIPELINE_ID (expected: $CI_PIPELINE_ID)"
+        if [ "$PIPELINE_ID" = "$CI_PIPELINE_ID" ]; then
+          echo "Deployed app matches pipeline ID"
+          exit 0
+        fi
+
+        echo "Mismatch or not ready yet, sleeping 5s..."
+        sleep 15
+      done
+
+      echo "App did not response expected CI_PIPELINE_ID"
+      echo "Response was: $BODY"
+      exit 1
+
+  after_script: 
+  - source test_vars.env
+
+  # Get PREFIX_LIST_ID|RUNNER_IP from test_vars.env
+  - export PREFIX_LIST_ID RUNNER_IP
+  # Get CURRENT_VERSION by CLI
+  - export "CURRENT_VERSION=$(aws ec2 describe-managed-prefix-lists --prefix-list-id ${PREFIX_LIST_ID} --query "PrefixLists[0].Version" --output text)"
+
+  # Deleting gitlab-runner IP from prefix-list
+  - aws ec2 modify-managed-prefix-list --prefix-list-id ${PREFIX_LIST_ID} --current-version ${CURRENT_VERSION} --remove-entries Cidr=${RUNNER_IP}/32
+
+  needs:
+    - job: deploy
+      artifacts: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "prod"'
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+      changes:
+        - ecs-alb-sandbox/app/**/*
+    - when: never

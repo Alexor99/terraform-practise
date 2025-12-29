@@ -1,0 +1,54 @@
+1.Терраформ развернуть:
+    1.VPC
+    2.route53 zone
+    3.ECS fargate (capacity provider + task definition + service), use nginx image for now
+    4.ALB  + 2xListeners (80 to redirect to https + https) + ACM + target group
+    5.link ECS service to Target group (make sure it passes health check)
+    6.ECR private (to be used later)
+2.Setup CICD (gitlab pipeline) to use IAM user (create one) to build hello world python or node js app, push to ECR, update task definition, restart service
+    1. Некоторые в CI создают новый таск дефинишн и новый имедж на каждом билде, обновляют сервис (но тут у тебя будет вопрос, терраформ будет видеть дрифт).
+Второй вариант перезаписывать LATEST тег и просто форсить рестарт сервиса.
+    2. Так же посмотришь как написать условия в CI, например ты хочешь билд имеджа на каждый коммит, а деплой только на мейн
+
+
+Comments from Mentor after review tf code:
+
+TODO - read about terraform apply --target <resource>, test it
+важно чтобы деплой делал минимально движений, прям абсолютный минимум
+TODO - допиши test step, чтобы после деплоя можно было проверить, что апка запустилась? здесь можно пойти двумя путями - просто проверить что таска запущена (но нужно знать, что не было робека) или постучаться по веб (реализуй в коде /health эндпоинт) и скажем отдавай там OK
+
+Дальнейшее TODO, чтобы завершить сценарий близкий к Real Life: настрой деплоймент в 2 энва.
+Здесь есть разные подходы, иногда каждый энв живет в своем аккаунте, иногда в одном, но разные VPC, иногда все в одном VPC, но разные ECS + ECS. У тебя доступны последние 2 (один аккаунт).  Но у каждого энва, отдельный hostname (домен)
+Выбери любой из них и реализуй следющий функционал:
+У тебя должно быть 3 энва (dev, qa, prd), поведение CI такое
+push to main branch - deploys to PRD env
+push to qa branch - deploys to QA env
+push to dev branch - deploys to DEV env
+
+TODO: Реализовать /health эндпоинт
+Во время билда, в имедж добавить через ARG -> ENV
+CI_PIPELINE_ID
+CI_COMMIT_BRANCH
+CI_COMMIT_SHA
+BUILD_TIMESTAMP (здесь время когда сбилдился имедж)
+В JS code реализуй чтобы по адресу /health отдавался JSON
+{"CI_PIPELINE_ID": xxx, .....}
+Добавь этот путь в healthcheck target group (там ты не сможешь указать проверку по самому body ответу, но по 200
+используй этот endpoint в последнем степе CI чтобы проверить, что задеплоилось и отвечает именно эта версия апки (сделай проверку сравнивая например CI_PIPELINE_ID и этого же поля из JSON). Таким образом ты кстати можешь убедиться что не только task definition обновился (а ведь новая таска могла и упасть, ECS откатит старую, а пайплайн у тебя зеленый), а и апка запущена
+
+TODO: когда несколько энвов, один конфиг (будь это parameter store или secrets manager) удобен, потому что terraform создал их 3 шт, туда положил все что тебе нужно - имя кластера, сервиса, хелсчек урл, а потом в CI только выбрать исходя из бренчи какой конфиг парсить и все. Вся логика ниже - одинакова для всех энвов
+if branch main, $secret_name = app_prd, if branch dev, $secret_name = app_dev, ...
+parse $secret_name, get ECS_CLUSTER, ECS_SERVICE, ....
+use variables to update task definition, restart service, healthcheck
+
+TODO: ECR cleanup policy. Отдельной задачей. В том подходе что ты описал, все хорошо, кроме того что имеджи будут накапливаться и никогда не чистятся. AWS дает возможность из коробки добавить клинап полиси. Добавь ее к каждому ECR (всегда лучше реджистри разделять прод и не прод), сделай чтобы в проде хранилось скажем 10 последних имеджей, а в дев и куа - 5
+
+TODO:
+Задача с БОЛЬШОЙ звездочкой (не реализовывай, подумай), а как сделать так, чтобы девелопер мог не только менять значения эвн вар, а и добавлять новые не обращаясь к тебе за помощью чтобы изменить TASK definition
+
+TODO: 
+1. В Dockerfile добавь AWS cli или напиши отдельно NodeJS скрипт, который вытянет AWS SECRET app-<env-name> сохранит его как .env
+2. Напиши entrypoint.sh, который выполнит из пункта 1 апку, потом source .env, потом nodejs app (запустит апку)
+3. Протестируй. Ожидаемый результат - если мне нужно добавить энв вару, я добавляю ключик в AWS secret, рестартую таску - готово. 
+entrypoint.sh => fetch aws secret as JSON -> parse to secret.env file -> source secret.env -> node main.js
+

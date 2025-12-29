@@ -1,0 +1,15 @@
+1. get access to aws sandbox account (SSO) kodnoralov
+2. create gitlab repository
+3. create sample resource random_password
+4. play with state (create s3 bucket manually in the account) and use gitlab storage
+5. write terraform to deploy
+   1. 2x vpc (eu-west-1 / ap-southeast-1), make subnets are in the same DC, use 2 AZs, use terraform module, do not create NAT gateway
+   2. play with apply/destroy/apply -target
+   3. use count
+   4. create 1 ec2 instance in each VPC (use Amazon 2023 AMI) in public VPC
+   5. create SG with inbound office IPs, use prefix_list
+   6. attach iam role & profile so ssm agent works, make sure it does
+   7. recreate ec2 instances using AMI ubuntu 24.04
+   8. read and add tfenv .terraform-version
+   9. add ssh key so you can connect via SSH
+   10. use user data to install (if not installed) ntpd agent/service and point it to a specific npt server 0,1,2,3.nl.pool.ntp.org

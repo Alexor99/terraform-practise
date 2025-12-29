@@ -1,0 +1,8 @@
+play with example, create TF code to add S3 bucket
+resource "aws_bucket" "test"
+ 
+move it to 
+ 
+resource "aws_bucket" "test123"
+ 
+move it the local module /modules/test/s3.tf resource "aws_bucket" "testmodule"

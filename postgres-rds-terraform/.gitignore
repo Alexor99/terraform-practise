@@ -1,0 +1,4 @@
+/rds-base/.terraform/*
+.terraform*
+hints.txt
+init.sql
